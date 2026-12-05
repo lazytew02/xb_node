@@ -61,13 +61,37 @@ show_menu() {
     echo "  10) 卸载服务"
     echo "  11) 显示所有管理命令"
     echo "  12) 按 IP 管理服务器上传限速"
-    echo "  13) 检查并更新 mita 和中间件"
+    echo "  13) 检查并更新 mieru 服务端 (mita)"
     echo "  14) 一键开启 BBR"
     echo "  15) 修改时区和时间自动校准"
     echo ""
     echo "  0) 退出"
     echo ""
     echo -e "${GREEN}========================================${NC}"
+}
+
+# 检查必要的目录
+check_requirements() {
+    print_info "检查系统环境..."
+
+    # 创建必要的目录
+    mkdir -p /var/run/mita
+    mkdir -p /etc/mita
+    mkdir -p /var/lib/mita
+
+    # 检查程序文件
+    if [[ ! -f "${SCRIPT_DIR}/mita" ]]; then
+        print_error "mita 程序不存在"
+        return 1
+    fi
+
+    if [[ ! -f "${SCRIPT_DIR}/mieru-xboard-bridge" ]]; then
+        print_error "mieru-xboard-bridge 程序不存在"
+        return 1
+    fi
+
+    print_success "环境检查完成"
+    return 0
 }
 
 # 获取用户输入配置
@@ -85,7 +109,7 @@ get_user_input() {
     XBOARD_URL="${XBOARD_URL%/}"
 
     # Token
-    read -r -p "节点通讯密钥 (Token): " XBOARD_TOKEN
+    read -p "节点通讯密钥 (Token): " XBOARD_TOKEN
     if [[ -z "$XBOARD_TOKEN" ]]; then
         print_error "Token 不能为空"
         return 1
@@ -124,10 +148,9 @@ get_user_input() {
 
 # 生成配置文件
 generate_config() {
-    local output=${1:-$CONFIG_FILE}
     print_info "生成配置文件..."
 
-    cat > "$output" << EOF || return 1
+    cat > "${CONFIG_FILE}" << EOF
 {
     "xboard_url": "${XBOARD_URL}",
     "token": "${XBOARD_TOKEN}",
@@ -146,7 +169,7 @@ create_systemd_services() {
     print_info "创建 systemd 服务..."
 
     # mita 服务
-    cat > /etc/systemd/system/mita.service << EOF || return 1
+    cat > /etc/systemd/system/mita.service << EOF
 [Unit]
 Description=mieru Server (mita)
 After=network.target
@@ -165,7 +188,7 @@ WantedBy=multi-user.target
 EOF
 
     # 中间件服务
-    cat > /etc/systemd/system/xb-mieru.service << EOF || return 1
+    cat > /etc/systemd/system/xb-mieru.service << EOF
 [Unit]
 Description=Xboard-mieru Bridge
 After=network.target mita.service
@@ -182,9 +205,38 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload || return 1
-    systemctl enable mita xb-mieru || return 1
+    systemctl daemon-reload
+    systemctl enable mita xb-mieru
     print_success "systemd 服务已创建并设置开机自启"
+}
+
+# 安装服务
+install_services() {
+    if ! check_requirements; then
+        return 1
+    fi
+
+    if ! get_user_input; then
+        return 1
+    fi
+
+    generate_config
+    create_systemd_services
+
+    print_info "启动服务..."
+    systemctl start mita || true
+    sleep 2
+    systemctl start xb-mieru || true
+    sleep 2
+
+    if systemctl is-active --quiet mita && systemctl is-active --quiet xb-mieru; then
+        print_success "服务安装并启动成功！"
+        echo ""
+        show_service_status
+    else
+        print_error "服务启动失败，请检查日志"
+        return 1
+    fi
 }
 
 # 启动服务
@@ -785,7 +837,6 @@ upload_limit_menu() {
 
 # mieru 服务端程序（mita）的版本显示与更新，来源为 GitHub 官方发布
 MITA_REPO="enfein/mieru"
-BRIDGE_REPO="lazytew02/xb_node"
 
 get_mita_version() {
     if [[ ! -x "${SCRIPT_DIR}/mita" ]]; then
@@ -804,501 +855,107 @@ fetch_url() {
     fi
 }
 
-release_arch() {
-    local missing
-    if (( EUID != 0 )); then
-        print_error "请使用 root 或 sudo 安装或更新服务" >&2
-        return 1
-    fi
-    if [[ "$(uname -s)" != Linux ]]; then
-        print_error "安装和更新仅支持 Linux/systemd" >&2
-        return 1
-    fi
-    missing=$(missing_tools systemctl python3 tar sha256sum mktemp cp mv chmod mkdir rm flock)
-    if [[ -n "$missing" ]]; then
-        print_error "缺少依赖: ${missing}，请手动安装" >&2
-        return 1
-    fi
-    if ! command -v curl >/dev/null && ! command -v wget >/dev/null; then
-        print_error "缺少 curl 或 wget，请手动安装其中一个" >&2
-        return 1
-    fi
-    case "$(uname -m)" in
-        x86_64|amd64) echo amd64 ;;
-        aarch64|arm64) echo arm64 ;;
-        *) print_error "不支持的 CPU 架构: $(uname -m)" >&2; return 1 ;;
-    esac
+# 输出 GitHub 最新正式发布的 tag，例如 v3.40.0
+get_latest_mita_tag() {
+    local json
+    json=$(fetch_url "https://api.github.com/repos/${MITA_REPO}/releases/latest" 20) || return 1
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "${json}" | head -n 1
 }
-
-# 锁定脚本目录，防止两次安装或更新交叉替换文件。不创建锁文件。
-lock_release_operation() {
-    if ! { exec {release_lock_fd}<"$SCRIPT_DIR" && flock -n "$release_lock_fd"; }; then
-        print_error "无法锁定安装目录，请检查目录权限或等待另一次安装/更新结束"
-        return 1
-    fi
-}
-
-latest_release_assets() {
-    local repo=$1 arch=$2 json=$3
-    if ! fetch_url "https://api.github.com/repos/${repo}/releases/latest" 30 > "$json" \
-        || ! online_release_assets "$json" "$repo" "$arch"; then
-        print_error "查询 ${repo} 正式发布失败，请检查发布资产、GitHub 网络访问或 API 限额" >&2
-        return 1
-    fi
-}
-
-online_release_assets() {
-    python3 - "$@" <<'PYTHON'
-import json
-import re
-import sys
-from urllib.parse import urlparse
-
-path, repo, arch = sys.argv[1:]
-try:
-    with open(path) as source:
-        release = json.load(source)
-    tag = release["tag_name"]
-    if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", tag):
-        raise ValueError("发布 tag 无效")
-    if release.get("draft") or release.get("prerelease"):
-        raise ValueError("不是正式发布")
-    assets = release["assets"]
-    if repo == "enfein/mieru":
-        if not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
-            raise ValueError("mita 版本格式无效")
-        name = f"mita_{tag.lstrip('v')}_linux_{arch}.tar.gz"
-        names = [name, name + ".sha256.txt"]
-    else:
-        candidates = [f"mieru-xboard-bridge_linux_{arch}",
-                      f"mieru-xboard-bridge-linux-{arch}",
-                      f"mieru-xboard-bridge_{arch}",
-                      f"mieru-xboard-bridge-{arch}", "mieru-xboard-bridge"]
-        names = [next((name for name in candidates
-                       if any(a.get("name") == name for a in assets)), "")]
-    print(tag)
-    for name in names:
-        matches = [a for a in assets if a.get("name") == name]
-        if not name or len(matches) != 1:
-            raise ValueError(f"缺少或重复的发布文件: {name}")
-        asset = matches[0]
-        url = asset["browser_download_url"]
-        parsed = urlparse(url)
-        if (parsed.scheme != "https" or parsed.netloc != "github.com"
-                or not parsed.path.startswith(f"/{repo}/releases/download/{tag}/")
-                or parsed.path.rsplit("/", 1)[-1] != name
-                or parsed.query or parsed.fragment):
-            raise ValueError("发布文件下载地址无效")
-        print(url)
-        if repo != "enfein/mieru":
-            digest = asset.get("digest")
-            if digest and not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
-                raise ValueError("发布文件 digest 格式无效")
-            print(digest or "-")
-except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
-    print(f"解析 GitHub 发布失败: {error}", file=sys.stderr)
-    sys.exit(1)
-PYTHON
-}
-
-online_verify_elf() {
-    python3 - "$1" "$2" <<'PYTHON'
-import sys
-
-try:
-    with open(sys.argv[1], "rb") as source:
-        header = source.read(64)
-    machine = {"amd64": 62, "arm64": 183}[sys.argv[2]]
-    if (len(header) < 64 or header[:4] != b"\x7fELF" or header[4] != 2
-            or header[5] != 1 or int.from_bytes(header[18:20], "little") != machine):
-        raise ValueError("不是当前架构的 64 位小端 ELF 程序")
-except (OSError, ValueError) as error:
-    print(f"ELF 架构校验失败 ({sys.argv[1]}): {error}", file=sys.stderr)
-    sys.exit(1)
-PYTHON
-}
-
-online_require_fresh_services() {
-    local service state
-    for service in mita xb-mieru; do
-        state=$(systemctl show "${service}.service" --property=LoadState --value) || {
-            print_error "无法查询 systemd 服务状态"
-            return 1
-        }
-        if [[ "$state" != "not-found" ]] || systemctl is-active --quiet "$service"; then
-            print_error "${service} 服务已安装或正在运行，拒绝重装；请使用菜单 13 检查更新"
-            return 1
-        fi
-    done
-}
-
-# 下载到调用方的同文件系统暂存目录，校验通过后才允许替换程序。
-download_mita() {
-    local tmp=$1 arch=$2 tag=$3 url=$4 checksum_url=$5 expected member version
-    print_info "下载并校验 mita ${tag} (${arch})..."
-    if ! fetch_url "$url" 600 > "$tmp/mita.tar.gz" \
-        || ! fetch_url "$checksum_url" 60 > "$tmp/mita.sha256.txt"; then
-        print_error "mita 下载失败，未替换程序"
-        return 1
-    fi
-    expected=$(python3 - "$tmp/mita.sha256.txt" "${url##*/}" <<'PYTHON'
-import re
-import sys
-try:
-    text = open(sys.argv[1]).read().strip()
-    match = re.fullmatch(r"([0-9a-fA-F]{64})(?:[ \t]+\*?([^\r\n]+))?", text)
-    if not match or (match[2] and match[2] not in (sys.argv[2], "./" + sys.argv[2])):
-        raise ValueError("官方 checksum 格式或文件名不符")
-    print(match[1])
-except (OSError, ValueError) as error:
-    print(error, file=sys.stderr)
-    sys.exit(1)
-PYTHON
-    ) || return 1
-    if ! printf '%s  %s\n' "$expected" "$tmp/mita.tar.gz" | sha256sum -c -; then
-        print_error "mita 官方 SHA256 校验失败，未替换程序"
-        return 1
-    fi
-    member=$(python3 - "$tmp/mita.tar.gz" <<'PYTHON'
-import sys
-import tarfile
-try:
-    with tarfile.open(sys.argv[1], "r:gz") as archive:
-        matches = [m for m in archive.getmembers() if m.name.split("/")[-1] == "mita"]
-        if len(matches) != 1 or not matches[0].isfile() or matches[0].name.startswith("/") or ".." in matches[0].name.split("/"):
-            raise ValueError("发布包必须包含唯一的普通 mita 文件")
-        print(matches[0].name)
-except (OSError, ValueError, tarfile.TarError) as error:
-    print(f"发布包无效: {error}", file=sys.stderr)
-    sys.exit(1)
-PYTHON
-    ) || return 1
-    if ! tar -xOzf "$tmp/mita.tar.gz" -- "$member" > "$tmp/mita" \
-        || ! online_verify_elf "$tmp/mita" "$arch" \
-        || ! chmod 755 "$tmp/mita"; then
-        print_error "mita 解包或架构校验失败，未替换程序"
-        return 1
-    fi
-    version=$("$tmp/mita" version) || { print_error "mita 无法运行"; return 1; }
-    if [[ "$version" != "${tag#v}" ]]; then
-        print_error "mita 版本不符: ${version}，未替换程序"
-        return 1
-    fi
-}
-
-download_bridge() {
-    local tmp=$1 arch=$2 tag=$3 url=$4 digest=$5
-    local file="$tmp/mieru-xboard-bridge"
-    print_info "下载并校验中间件 ${tag} (${arch})..."
-    if ! fetch_url "$url" 600 > "$file"; then
-        print_error "中间件下载失败，未替换程序"
-        return 1
-    fi
-    if [[ "$digest" == "-" ]]; then
-        print_warning "中间件发布未提供 SHA256 digest，无法校验发布摘要"
-    elif ! printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum -c -; then
-        print_error "中间件 SHA256 digest 校验失败，未替换程序"
-        return 1
-    fi
-    if ! online_verify_elf "$file" "$arch" || ! chmod 755 "$file"; then
-        print_error "中间件架构或权限校验失败，未替换程序"
-        return 1
-    fi
-}
-
-backup_binary() {
-    local file=$1 backup
-    backup=$(mktemp "${file}.bak.XXXXXX") || return 1
-    if ! cp -p -- "$file" "$backup"; then
-        rm -f -- "$backup"
-        return 1
-    fi
-    printf '%s\n' "$backup"
-}
-
-# install_services 的 EXIT trap 调用此函数，撤销本次已生效的安装步骤。
-rollback_install() {
-    local file failed=0
-    if (( units_changed )); then
-        systemctl stop xb-mieru mita || failed=1
-        systemctl disable mita xb-mieru || failed=1
-        rm -f -- /etc/systemd/system/mita.service /etc/systemd/system/xb-mieru.service || failed=1
-        systemctl daemon-reload || failed=1
-    fi
-    if (( config_changed )); then
-        if [[ -e "$tmp/config.old" ]]; then
-            if ! mv -fT -- "$tmp/config.old" "$CONFIG_FILE"; then
-                print_error "无法恢复配置，备份保存在 ${tmp}/config.old"
-                keep_tmp=1
-                failed=1
-            fi
-        else
-            rm -f -- "$CONFIG_FILE" || failed=1
-        fi
-    fi
-    for file in "${replaced[@]}"; do
-        [[ ! -e "$tmp/$file" ]] || continue
-        if [[ -n "${backups[$file]:-}" ]]; then
-            if ! mv -fT -- "${backups[$file]}" "${SCRIPT_DIR}/${file}"; then
-                print_error "无法恢复 ${file}，备份保存在 ${backups[$file]}"
-                failed=1
-            fi
-        else
-            rm -f -- "${SCRIPT_DIR}/${file}" || failed=1
-        fi
-    done
-    if (( failed )); then
-        print_error "安装回滚不完整，请检查程序、配置和 systemd 服务状态"
-    elif (( ${#replaced[@]} )); then
-        print_info "已撤销本次安装"
-    fi
-}
-
-install_services() (
-    local arch tmp confirm file backup metadata config_changed=0 units_changed=0 keep_tmp=0
-    local -a mita_release bridge_release replaced=()
-    local -A backups=()
-    arch=$(release_arch) || return 1
-    lock_release_operation || return 1
-    online_require_fresh_services || return 1
-    for file in mita mieru-xboard-bridge; do
-        if [[ -e "${SCRIPT_DIR}/${file}" || -L "${SCRIPT_DIR}/${file}" ]]; then
-            if [[ ! -f "${SCRIPT_DIR}/${file}" || -L "${SCRIPT_DIR}/${file}" ]]; then
-                print_error "${file} 不是普通文件，拒绝覆盖"
-                return 1
-            fi
-            read -r -p "已存在 ${file}，确认备份后覆盖？(y/N): " confirm || return 1
-            [[ "$confirm" == [yY] ]] || { print_info "已取消安装"; return 0; }
-        fi
-    done
-    get_user_input || return 1
-    # 先验证配置，再联网，避免无效 JSON 在安装后才暴露。
-    python3 - "$XBOARD_URL" "$NODE_ID" "$PULL_INTERVAL" "$PUSH_INTERVAL" <<'PYTHON' || return 1
-import sys
-from urllib.parse import urlparse
-url = urlparse(sys.argv[1])
-if url.scheme not in ("http", "https") or not url.netloc or any(
-        not value.isascii() or not value.isdecimal() or int(value) <= 0
-        for value in sys.argv[2:]):
-    sys.exit("配置无效：地址必须为 HTTP(S)，节点 ID 和间隔必须为正整数")
-PYTHON
-    NODE_ID=$(python3 -c 'import sys; print(int(sys.argv[1]))' "$NODE_ID") || return 1
-    PULL_INTERVAL=$(python3 -c 'import sys; print(int(sys.argv[1]))' "$PULL_INTERVAL") || return 1
-    PUSH_INTERVAL=$(python3 -c 'import sys; print(int(sys.argv[1]))' "$PUSH_INTERVAL") || return 1
-    tmp=$(mktemp -d "${SCRIPT_DIR}/.online-install.XXXXXX") || return 1
-    trap 'if (( $? != 0 )); then rollback_install; fi; if (( ! keep_tmp )); then rm -rf -- "$tmp"; fi' EXIT
-    trap 'exit 1' HUP INT TERM
-    print_info "正在查询 GitHub 最新正式发布..."
-    metadata=$(latest_release_assets "$MITA_REPO" "$arch" "$tmp/mita-release.json") || return 1
-    mapfile -t mita_release <<< "$metadata"
-    metadata=$(latest_release_assets "$BRIDGE_REPO" "$arch" "$tmp/bridge-release.json") || return 1
-    mapfile -t bridge_release <<< "$metadata"
-    download_mita "$tmp" "$arch" "${mita_release[@]}" || return 1
-    download_bridge "$tmp" "$arch" "${bridge_release[@]}" || return 1
-    online_require_fresh_services || return 1
-    for file in mita mieru-xboard-bridge; do
-        if [[ -e "${SCRIPT_DIR}/${file}" || -L "${SCRIPT_DIR}/${file}" ]]; then
-            if [[ ! -f "${SCRIPT_DIR}/${file}" || -L "${SCRIPT_DIR}/${file}" ]]; then
-                print_error "${file} 不是普通文件，拒绝覆盖"
-                return 1
-            fi
-            backup=$(backup_binary "${SCRIPT_DIR}/${file}") || { print_error "备份 ${file} 失败"; return 1; }
-            backups[$file]=$backup
-            print_info "旧程序已备份: ${backup}"
-        fi
-    done
-    XBOARD_URL=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1], ensure_ascii=False)[1:-1])' "$XBOARD_URL") || return 1
-    XBOARD_TOKEN=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1], ensure_ascii=False)[1:-1])' "$XBOARD_TOKEN") || return 1
-    if [[ -e "$CONFIG_FILE" || -L "$CONFIG_FILE" ]]; then
-        if [[ ! -f "$CONFIG_FILE" || -L "$CONFIG_FILE" ]] || ! cp -p -- "$CONFIG_FILE" "$tmp/config.old"; then
-            print_error "配置文件不是普通文件或无法备份，安装已取消"
-            return 1
-        fi
-    fi
-    (umask 077; generate_config "$tmp/config.new") || { print_error "生成配置失败"; return 1; }
-    mkdir -p /var/run/mita /etc/mita /var/lib/mita || return 1
-    for file in mita mieru-xboard-bridge; do
-        replaced+=("$file")
-        mv -fT -- "$tmp/$file" "${SCRIPT_DIR}/${file}" || { print_error "替换 ${file} 失败"; return 1; }
-    done
-    config_changed=1
-    mv -fT -- "$tmp/config.new" "$CONFIG_FILE" || { print_error "替换配置失败"; return 1; }
-    units_changed=1
-    create_systemd_services || { print_error "创建 systemd 服务失败"; return 1; }
-    if ! systemctl start mita || ! systemctl start xb-mieru \
-        || ! systemctl is-active --quiet mita || ! systemctl is-active --quiet xb-mieru; then
-        print_error "服务启动失败，请检查 journalctl -u mita -u xb-mieru"
-        return 1
-    fi
-    print_success "安装完成：mita ${mita_release[0]#v}，中间件 ${bridge_release[0]}，目录 ${SCRIPT_DIR}"
-)
 
 # 判断 $1 是否比 $2 新，例如 3.41.0 比 3.40.0 新
 version_newer() {
     [[ -n "$1" && "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
 }
 
-check_service_binary() {
-    local service=$1 file=$2 state exec_start
-    state=$(systemctl show "${service}.service" --property=LoadState --value) || state=""
-    [[ "$state" == not-found ]] && return 0
-    if [[ "$state" != loaded ]] \
-        || ! exec_start=$(systemctl show "${service}.service" --property=ExecStart --value) \
-        || [[ "$exec_start" != "{ path=${file} ; "* || "$exec_start" == *'} ; {'* ]]; then
-        print_error "无法确认 ${service} 的 ExecStart 指向 ${file}，拒绝替换或重启"
+# 检查并更新 mieru 服务端程序（mita）
+update_mita() {
+    local arch current tag latest confirm asset base tmp new_mita
+    if (( EUID != 0 )); then
+        print_error "请使用 root 或 sudo 更新程序"
         return 1
     fi
-}
-
-service_activity() {
-    local state
-    state=$(systemctl show "$1.service" --property=ActiveState --value) || state=""
-    case "$state" in
-        active) echo active ;;
-        inactive|failed) echo stopped ;;
-        *) print_error "无法确认 $1 的运行状态，请待服务状态稳定后再更新" >&2; return 1 ;;
+    if [[ ! -x "${SCRIPT_DIR}/mita" ]]; then
+        print_error "未找到 mita 程序，请先安装服务"
+        return 1
+    fi
+    if ! command -v curl >/dev/null && ! command -v wget >/dev/null; then
+        print_error "未找到 curl 或 wget，请先安装其中一个"
+        return 1
+    fi
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *)
+            print_error "官方发布不支持的 CPU 架构: $(uname -m)"
+            return 1
+            ;;
     esac
-}
 
-restart_checked() {
-    systemctl "$1" "$2" || return 1
-    # Type=simple 的启动命令可能在程序退出前就返回成功。
-    sleep 2
-    systemctl is-active --quiet "$2"
-}
-
-recover_bridge() {
-    if systemctl is-active --quiet xb-mieru; then
-        restart_checked restart xb-mieru
-    else
-        restart_checked start xb-mieru
-    fi
-}
-
-rollback_update() {
-    local failed=0
-    print_warning "${service} 更新失败，正在恢复旧程序和服务状态"
-    if ! mv -fT -- "$backup" "$file"; then
-        print_error "无法恢复 ${file}，旧程序备份保存在 ${backup}；未尝试运行未回滚的程序"
+    current=$(get_mita_version)
+    print_info "正在查询 GitHub 最新版本..."
+    tag=$(get_latest_mita_tag) || true
+    if [[ -z "${tag}" ]]; then
+        print_error "无法获取最新版本，请检查服务器能否访问 github.com，或 API 请求次数是否已达上限"
         return 1
     fi
-    if [[ "$activity" == active ]] && ! restart_checked restart "$service"; then
-        print_error "旧程序已恢复，但无法恢复 ${service} 的运行状态"
-        failed=1
+    latest="${tag#v}"
+    print_info "当前版本: ${current}    最新版本: ${latest}"
+    if ! version_newer "${latest}" "${current}"; then
+        print_success "mita 已是最新版本"
+        return 0
     fi
-    if [[ "$bridge_activity" == active ]]; then
-        if ! systemctl is-active --quiet mita || ! recover_bridge; then
-            print_error "无法恢复 xb-mieru 的运行状态"
-            failed=1
+    read -r -p "确认将 mita 从 ${current} 更新到 ${latest}？更新期间服务会短暂中断 (y/N): " confirm || return 1
+    [[ ${confirm:-} == [yY] ]] || { print_info "已取消更新"; return 0; }
+
+    asset="mita_${latest}_linux_${arch}.tar.gz"
+    base="https://github.com/${MITA_REPO}/releases/download/${tag}"
+    tmp=$(mktemp -d) || return 1
+    print_info "正在下载并校验 ${asset}..."
+    if ! fetch_url "${base}/${asset}" 600 > "${tmp}/${asset}" \
+        || ! fetch_url "${base}/${asset}.sha256.txt" 60 > "${tmp}/${asset}.sha256.txt" \
+        || ! (cd "${tmp}" && sha256sum -c "${asset}.sha256.txt") \
+        || ! mkdir "${tmp}/extract" \
+        || ! tar -xzf "${tmp}/${asset}" -C "${tmp}/extract" --no-same-owner; then
+        rm -rf -- "${tmp}"
+        print_error "下载或校验失败，mita 未更新"
+        return 1
+    fi
+    new_mita="$(find "${tmp}/extract" -type f -name mita | head -n 1)"
+    if [[ -z "${new_mita}" ]] || ! chmod +x "${new_mita}" \
+        || [[ "$("${new_mita}" version 2>/dev/null)" != "${latest}" ]]; then
+        rm -rf -- "${tmp}"
+        print_error "发布包中的 mita 无法运行或版本不符，mita 未更新"
+        return 1
+    fi
+
+    # 先覆盖写入临时文件再重命名，避免改动正在运行的程序文件
+    if ! cp -p "${SCRIPT_DIR}/mita" "${SCRIPT_DIR}/mita.bak" \
+        || ! install -m 755 "${new_mita}" "${SCRIPT_DIR}/mita.new" \
+        || ! mv -f "${SCRIPT_DIR}/mita.new" "${SCRIPT_DIR}/mita"; then
+        rm -f -- "${SCRIPT_DIR}/mita.new"
+        rm -rf -- "${tmp}"
+        print_error "替换 mita 程序失败，mita 未更新"
+        return 1
+    fi
+    rm -rf -- "${tmp}"
+
+    # 只重启更新前正在运行的服务，保持用户主动停止的状态
+    if systemctl is-active --quiet mita; then
+        systemctl restart mita || true
+        sleep 2
+        if systemctl is-active --quiet xb-mieru; then
+            systemctl restart xb-mieru || true
         fi
-    fi
-    if (( ! failed )); then
-        print_info "已恢复旧程序和更新前的服务状态"
-    fi
-}
-
-replace_service_binary() (
-    local service=$1 staged=$2 file="${SCRIPT_DIR}/${2##*/}" activity bridge_activity=stopped backup
-    if [[ ! -f "$file" || -L "$file" ]]; then
-        print_error "${file} 不是普通文件，拒绝替换"
-        return 1
-    fi
-    check_service_binary "$service" "$file" || return 1
-    activity=$(service_activity "$service") || return 1
-    if [[ "$activity" == active ]]; then
-        if [[ "$service" == mita ]]; then
-            bridge_activity=$(service_activity xb-mieru) || return 1
-            if [[ "$bridge_activity" == active ]]; then
-                check_service_binary xb-mieru "${SCRIPT_DIR}/mieru-xboard-bridge" || return 1
-            fi
-        elif ! systemctl is-active --quiet mita; then
-            print_error "mita 未运行，拒绝重启 xb-mieru，以免连带启动 mita"
+        if ! systemctl is-active --quiet mita; then
+            print_warning "新版本启动失败，正在回滚到 ${current}"
+            mv -f "${SCRIPT_DIR}/mita.bak" "${SCRIPT_DIR}/mita"
+            systemctl restart mita || true
+            print_error "已回滚到 ${current}，请查看日志: journalctl -u mita -n 50"
             return 1
         fi
     fi
-    backup=$(backup_binary "$file") || { print_error "备份 ${file} 失败"; return 1; }
-    trap 'if (( $? != 0 )) && [[ ! -e "$staged" ]]; then rollback_update; fi' EXIT
-    trap 'exit 1' HUP INT TERM
-    mv -fT -- "$staged" "$file" || { print_error "替换 ${file} 失败"; return 1; }
-    if [[ "$activity" == active ]] && ! restart_checked restart "$service"; then
-        print_error "${service} 新版本启动失败，请查看 journalctl -u ${service}"
-        return 1
-    fi
-    if [[ "$bridge_activity" == active ]] && ! recover_bridge; then
-        print_error "mita 重启后恢复 xb-mieru 失败，请查看 journalctl -u xb-mieru"
-        return 1
-    fi
-    print_success "${service} 已更新，旧程序备份为 ${backup}"
-)
-
-update_mita() {
-    local tmp=$1 arch=$2 current latest metadata confirm
-    local -a release
-    print_info "检查 mita 最新正式发布..."
-    metadata=$(latest_release_assets "$MITA_REPO" "$arch" "$tmp/mita-release.json") || return 1
-    mapfile -t release <<< "$metadata"
-    if [[ ! -x "${SCRIPT_DIR}/mita" || -L "${SCRIPT_DIR}/mita" ]]; then
-        print_error "未找到可更新的 mita 普通可执行文件，请检查安装目录"
-        return 1
-    fi
-    current=$(get_mita_version)
-    latest="${release[0]#v}"
-    if [[ ! "$current" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        print_error "无法识别本地 mita 版本，拒绝更新以免降级"
-        return 1
-    fi
-    current=${current#v}
-    print_info "mita 当前版本: ${current}，最新正式版本: ${latest}"
-    if ! version_newer "$latest" "$current"; then
-        print_success "本地 mita 版本不低于最新正式版本，无需更新"
-        return 0
-    fi
-    read -r -p "确认将 mita 从 ${current} 更新到 ${latest}？运行中的服务可能短暂中断 (y/N): " confirm || return 1
-    [[ "$confirm" == [yY] ]] || { print_info "已取消 mita 更新"; return 0; }
-    download_mita "$tmp" "$arch" "${release[@]}" || return 1
-    replace_service_binary mita "$tmp/mita"
+    print_success "mita 已更新到 ${latest}，旧版本备份为 ${SCRIPT_DIR}/mita.bak"
 }
-
-update_bridge() {
-    local tmp=$1 arch=$2 file="${SCRIPT_DIR}/mieru-xboard-bridge" metadata confirm hash digest
-    local -a release
-    print_info "检查中间件最新正式发布..."
-    metadata=$(latest_release_assets "$BRIDGE_REPO" "$arch" "$tmp/bridge-release.json") || return 1
-    mapfile -t release <<< "$metadata"
-    if [[ ! -f "$file" || -L "$file" ]] || ! hash=$(sha256sum < "$file"); then
-        print_error "找不到中间件普通文件或无法计算其 SHA256，请检查安装目录"
-        return 1
-    fi
-    hash=${hash%% *}
-    digest=${release[2]#sha256:}
-    if [[ "$digest" == '-' ]]; then
-        download_bridge "$tmp" "$arch" "${release[@]}" || return 1
-        digest=$(sha256sum < "$tmp/mieru-xboard-bridge") || return 1
-        digest=${digest%% *}
-    fi
-    if [[ "$hash" == "${digest,,}" ]]; then
-        print_success "本地中间件与最新正式发布 ${release[0]} 内容相同，无需更新"
-        return 0
-    fi
-    read -r -p "本地中间件与 ${release[0]} 内容不同，确认替换？运行中的中间件可能短暂中断 (y/N): " confirm || return 1
-    [[ "$confirm" == [yY] ]] || { print_info "已取消中间件更新"; return 0; }
-    if [[ "${release[2]}" != '-' ]]; then
-        download_bridge "$tmp" "$arch" "${release[@]}" || return 1
-    fi
-    replace_service_binary xb-mieru "$tmp/mieru-xboard-bridge"
-}
-
-update_services() (
-    local arch tmp failed=0
-    arch=$(release_arch) || return 1
-    lock_release_operation || return 1
-    tmp=$(mktemp -d "${SCRIPT_DIR}/.update.XXXXXX") || return 1
-    trap 'rm -rf -- "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
-    update_mita "$tmp" "$arch" || failed=1
-    update_bridge "$tmp" "$arch" || failed=1
-    return "$failed"
-)
 
 # 一键开启 BBR，执行第三方脚本 byJoey/Actions-bbr-v3
 install_bbr() {
@@ -1456,9 +1113,9 @@ main() {
 
         case $CHOICE in
             1)
-                install_services || true
+                install_services
                 echo ""
-                read -r -p "按回车键继续..." || return 0
+                read -p "按回车键继续..."
                 ;;
             2)
                 start_services
@@ -1514,7 +1171,7 @@ main() {
                 read -r -p "按回车键继续..." || return 0
                 ;;
             13)
-                update_services || true
+                update_mita || true
                 echo ""
                 read -r -p "按回车键继续..." || return 0
                 ;;
