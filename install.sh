@@ -5,8 +5,11 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG_FILE="${SCRIPT_DIR}/config.json"
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="${SCRIPT_PATH%/*}"
+SCRIPT_DIR="${SCRIPT_DIR:-/}"
+CONFIG_FILE="${SCRIPT_DIR%/}/config.json"
+MITA_CONFIG_FILE_PATH="${SCRIPT_DIR%/}/server.conf.pb"
 
 # 颜色定义
 RED='\033[0;31m'
@@ -74,19 +77,19 @@ show_menu() {
 check_requirements() {
     print_info "检查系统环境..."
 
-    # 创建必要的目录
-    mkdir -p /var/run/mita
-    mkdir -p /etc/mita
-    mkdir -p /var/lib/mita
-
-    # 检查程序文件
-    if [[ ! -f "${SCRIPT_DIR}/mita" ]]; then
-        print_error "mita 程序不存在"
+    if [[ "${SCRIPT_DIR}" == *[[:cntrl:]]* ]]; then
+        print_error "部署目录不能包含控制字符"
         return 1
     fi
 
-    if [[ ! -f "${SCRIPT_DIR}/mieru-xboard-bridge" ]]; then
-        print_error "mieru-xboard-bridge 程序不存在"
+    # 检查程序文件
+    if [[ ! -f "${SCRIPT_DIR}/mita" || ! -x "${SCRIPT_DIR}/mita" ]]; then
+        print_error "mita 程序不存在或不可执行: ${SCRIPT_DIR}/mita"
+        return 1
+    fi
+
+    if [[ ! -f "${SCRIPT_DIR}/mieru-xboard-bridge" || ! -x "${SCRIPT_DIR}/mieru-xboard-bridge" ]]; then
+        print_error "mieru-xboard-bridge 程序不存在或不可执行: ${SCRIPT_DIR}/mieru-xboard-bridge"
         return 1
     fi
 
@@ -166,7 +169,12 @@ EOF
 
 # 创建 systemd 服务文件
 create_systemd_services() {
+    local work_dir
     print_info "创建 systemd 服务..."
+
+    # 转义 systemd 的 % 说明符；程序通过工作目录下的相对路径启动。
+    work_dir=${SCRIPT_DIR%/}
+    work_dir=${work_dir//%/%%}
 
     # mita 服务
     cat > /etc/systemd/system/mita.service << EOF
@@ -176,7 +184,9 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${SCRIPT_DIR}/mita run
+WorkingDirectory=${work_dir}/.
+ExecStart=/bin/bash -c 'exec ./mita run'
+Environment=MITA_CONFIG_FILE=server.conf.pb
 Environment=MITA_INSECURE_UDS=1
 RuntimeDirectory=mita
 Restart=on-failure
@@ -196,7 +206,8 @@ Requires=mita.service
 
 [Service]
 Type=simple
-ExecStart=${SCRIPT_DIR}/mieru-xboard-bridge -config ${CONFIG_FILE}
+WorkingDirectory=${work_dir}/.
+ExecStart=/bin/bash -c 'exec ./mieru-xboard-bridge -config config.json'
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1048576
@@ -220,13 +231,28 @@ install_services() {
         return 1
     fi
 
+    print_info "部署目录: ${SCRIPT_DIR}"
     generate_config
+
+    # 旧版配置只在本地配置不存在时复制，保留原文件。
+    if [[ ! -e "${MITA_CONFIG_FILE_PATH}" && ! -L "${MITA_CONFIG_FILE_PATH}" && -f /etc/mita/server.conf.pb ]]; then
+        if ! install -m 600 -- /etc/mita/server.conf.pb "${MITA_CONFIG_FILE_PATH}"; then
+            print_error "无法复制旧版 mita 配置"
+            return 1
+        fi
+    fi
     create_systemd_services
 
-    print_info "启动服务..."
-    systemctl start mita || true
+    print_info "按当前部署目录启动服务..."
+    if ! systemctl restart mita; then
+        print_error "mita 启动失败，请检查日志"
+        return 1
+    fi
     sleep 2
-    systemctl start xb-mieru || true
+    if ! systemctl restart xb-mieru; then
+        print_error "xb-mieru 启动失败，请检查日志"
+        return 1
+    fi
     sleep 2
 
     if systemctl is-active --quiet mita && systemctl is-active --quiet xb-mieru; then
@@ -441,29 +467,30 @@ show_all_commands() {
     echo -e "${CYAN}【手动运行】${NC}"
     echo ""
     echo "  手动运行 mita (调试模式):"
-    echo "    cd ${SCRIPT_DIR}"
-    echo "    MITA_INSECURE_UDS=1 ./mita run"
+    printf '    cd -- %q\n' "${SCRIPT_DIR}"
+    echo "    install -d /run/mita"
+    echo "    MITA_INSECURE_UDS=1 MITA_CONFIG_FILE=server.conf.pb ./mita run"
     echo ""
     echo "  手动运行中间件 (调试模式):"
-    echo "    cd ${SCRIPT_DIR}"
+    printf '    cd -- %q\n' "${SCRIPT_DIR}"
     echo "    ./mieru-xboard-bridge -config config.json"
     echo ""
     echo -e "${CYAN}【mita 管理命令】${NC}"
     echo ""
     echo "  查看 mita 配置:"
-    echo "    ${SCRIPT_DIR}/mita describe config"
+    printf '    %q describe config\n' "${SCRIPT_DIR}/mita"
     echo ""
     echo "  查看 mita 用户:"
-    echo "    ${SCRIPT_DIR}/mita get users"
+    printf '    %q get users\n' "${SCRIPT_DIR}/mita"
     echo ""
     echo "  查看 mita 连接:"
-    echo "    ${SCRIPT_DIR}/mita get connections"
+    printf '    %q get connections\n' "${SCRIPT_DIR}/mita"
     echo ""
     echo "  查看 mita 指标:"
-    echo "    ${SCRIPT_DIR}/mita get metrics"
+    printf '    %q get metrics\n' "${SCRIPT_DIR}/mita"
     echo ""
     echo "  热重载 mita 配置:"
-    echo "    ${SCRIPT_DIR}/mita reload"
+    printf '    %q reload\n' "${SCRIPT_DIR}/mita"
     echo ""
     echo -e "${CYAN}【配置文件】${NC}"
     echo ""
@@ -471,10 +498,10 @@ show_all_commands() {
     echo "    ${CONFIG_FILE}"
     echo ""
     echo "  查看配置文件:"
-    echo "    cat ${CONFIG_FILE}"
+    printf '    cat -- %q\n' "${CONFIG_FILE}"
     echo ""
-    echo "  mita 配置目录:"
-    echo "    /etc/mita/"
+    echo "  mita 配置文件:"
+    echo "    ${MITA_CONFIG_FILE_PATH}"
     echo ""
     echo -e "${GREEN}========================================${NC}"
 }
